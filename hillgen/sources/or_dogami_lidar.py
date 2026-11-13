@@ -327,7 +327,17 @@ class ORDOGAMILidar:
                 t_w = px1 - px0
 
                 n += 1
-                tif = tile_dir / f"_dogami_{row}_{col}.tif"
+                # Key the tile by its NATIVE-SR EXTENT, never by grid index.
+                # row/col are box-relative: two boxes with different origins
+                # each produce _dogami_0_0 for completely different ground.
+                # The shared cache's skip-if-exists then hands one box the
+                # other's terrain, and gdal_translate -a_ullr below stamps it
+                # with the *requesting* box's corners: wrong elevations,
+                # correctly georeferenced, no error raised. Keying on the
+                # extent makes a cache hit mean "identical ground"; grids that
+                # do not align simply miss instead of colliding.
+                key = f"{round(t_west)}_{round(t_south)}_{t_w}x{t_h}"
+                tif = tile_dir / f"_dogami_{key}.tif"
                 if progress_cb:
                     progress_cb(f"  [{n}/{total}] tile ({col},{row}) {t_w}x{t_h}px ...")
 
@@ -424,12 +434,27 @@ def _fetch_tiff(url: str, dest: Path, label: str = "") -> None:
             if proc.returncode == 0 and code == "200":
                 # The server answers bad requests with a 200 HTML/JSON error page,
                 # so sniff the magic bytes before trusting it.
-                with open(tmp, "rb") as fh:
-                    magic = fh.read(2)
+                #
+                # An unreadable temp file is a transport fault, not a bad
+                # response: curl intermittently reports 200 while the file is
+                # missing on the network volume. Letting that FileNotFoundError
+                # escape the retry loop killed a nine-hour box over one blip.
+                try:
+                    with open(tmp, "rb") as fh:
+                        magic = fh.read(2)
+                except OSError as exc:
+                    last = f"temp unreadable after http=200: {exc}"
+                    if attempt == _HTTP_RETRIES:
+                        break
+                    time.sleep(_HTTP_BACKOFF * attempt)
+                    continue
                 if magic in (b"II", b"MM"):
                     os.replace(tmp, dest)
                     return
-                snippet = tmp.read_text(errors="replace")[:300]
+                try:
+                    snippet = tmp.read_text(errors="replace")[:300]
+                except OSError:
+                    snippet = "<temp file unreadable>"
                 raise RuntimeError(
                     f"DOGAMI tile {label} returned non-TIFF response:\n{snippet}"
                 )
@@ -532,10 +557,19 @@ def _run(cmd: List[str], stdin: Optional[str] = None) -> subprocess.CompletedPro
 
 
 def _cleanup(tile_dir: Path) -> None:
-    """Remove intermediate tiles/VRTs; never fatal."""
+    """Remove derived VRTs. KEEP the cached .tif tiles; never fatal.
+
+    This directory doubles as the download cache for this source and every
+    tile costs a slow exportImage round-trip. Deleting the .tif files here
+    meant each box restarted from zero: a large box discarded roughly nine
+    hours of fetching on every retry. Only the VRTs are cheap to rebuild,
+    so only the VRTs go.
+
+    The directory is deliberately not rmdir'd - it is shared, and another
+    worker may be fetching into it right now.
+    """
     try:
-        for p in tile_dir.glob("_*"):
+        for p in tile_dir.glob("_*.vrt"):
             p.unlink(missing_ok=True)
-        tile_dir.rmdir()
     except OSError:
         pass
